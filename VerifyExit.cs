@@ -1,0 +1,98 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+using System.Windows.Forms;
+
+internal static class VerifyExit
+{
+    private static void Check(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static void Wait(Func<bool> predicate, string message)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!predicate())
+        {
+            if (DateTime.UtcNow > deadline) throw new Exception(message);
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+    }
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            var assembly = Assembly.LoadFrom(args[0]);
+            var type = assembly.GetType("Launcher+Supervisor", true);
+            foreach (string mode in new[] { "graceful", "helper", "extend", "stop-extending", "noise", "no-client", "late-client", "natural" })
+            {
+                string directory = Path.Combine(args[2], mode);
+                Directory.CreateDirectory(directory);
+                string script = Path.Combine(directory, "index.js");
+                File.Copy(args[3], script, true);
+                File.Copy(args[4], Path.Combine(directory, "control.js"), true);
+                var context = (ApplicationContext)Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.NonPublic,
+                    null, new object[] { args[1], script, directory, new[] { mode }, mode, directory, 500 }, null);
+                var elapsed = new Stopwatch();
+                using (context)
+                using (var trigger = new System.Windows.Forms.Timer())
+                {
+                    string ready = Path.Combine(directory, "ready");
+                    Wait(delegate { return File.Exists(ready); }, "Node was not ready: " + mode);
+                    var refreshMenu = type.GetMethod("RefreshMenu", BindingFlags.Instance | BindingFlags.NonPublic);
+                    refreshMenu.Invoke(context, null);
+                    var tray = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+                    int available = 0;
+                    foreach (ToolStripItem item in tray.ContextMenuStrip.Items) if (item.Available) available++;
+                    Check(available == 2, "Headless menu must contain only the heading and Exit");
+                    Check(tray.ContextMenuStrip.Items[0].Text == mode, "Incorrect application heading");
+                    int childId = Int32.Parse(File.ReadAllText(ready));
+                    using (var child = Process.GetProcessById(childId))
+                    {
+                        bool requested = false;
+                        trigger.Interval = 20;
+                        trigger.Tick += delegate {
+                            if (requested) return;
+                            requested = true;
+                            elapsed.Start();
+                            if (mode == "natural") return;
+                            var request = type.GetMethod("RequestExit", BindingFlags.Instance | BindingFlags.NonPublic);
+                            request.Invoke(context, null);
+                            refreshMenu.Invoke(context, null);
+                            var item = (ToolStripMenuItem)type.GetField("exitItem", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+                            Check(!item.Enabled, "Exit menu remained enabled");
+                            request.Invoke(context, null); // Must not send a second request or reset the deadline.
+                        };
+                        trigger.Start();
+                        Application.Run(context);
+                        trigger.Stop();
+                        elapsed.Stop();
+                        int code = (int)type.GetField("ExitCode", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+                        bool graceful = mode == "graceful" || mode == "helper" || mode == "extend" || mode == "late-client" || mode == "natural";
+                        Check(code == (graceful ? 17 : 1), "Wrong exit code for " + mode + ": " + code);
+                        if (mode == "extend") Check(elapsed.ElapsedMilliseconds >= 900, "Repeated extensions did not keep Node alive");
+                        if (mode == "stop-extending") Check(elapsed.ElapsedMilliseconds >= 800, "Extension was not applied");
+                        if (!graceful) Check(elapsed.ElapsedMilliseconds < 2200, "Timeout was extended unexpectedly: " + mode);
+                        if (mode != "no-client" && mode != "natural")
+                            Check(File.ReadAllText(Path.Combine(directory, "requests")).Trim() == "1", "Exit requested more than once");
+                        context.Dispose(); // Close the job before checking its remaining child.
+                        Check(child.WaitForExit(5000), "Descendant survived exit: " + mode);
+                    }
+                }
+                Console.WriteLine("PASS: exit protocol " + mode + " (" + elapsed.ElapsedMilliseconds + " ms)");
+            }
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+    }
+}
