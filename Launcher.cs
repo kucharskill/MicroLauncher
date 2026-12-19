@@ -190,7 +190,7 @@ internal static class Launcher
         }
     }
 
-    private static string PathKey(string exe)
+    internal static string PathKey(string exe)
     {
         using (var hash = SHA256.Create())
             return BitConverter.ToString(hash.ComputeHash(

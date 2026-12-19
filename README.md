@@ -16,7 +16,7 @@ The launcher exits when the script finishes. Windows 11 24H2 and later support c
 
 ## Updates
 
-At startup each copy checks GitHub Releases in the background at most once every ten minutes. The first launch starts the ten-minute interval. The launcher verifies the release asset against GitHub's SHA-256 digest and replaces only its own executable, preserving its filename. The next launch uses the new version. Leave the adjacent `.exe.update` timestamp file in place. A failed check leaves the current version usable.
+At startup each copy checks GitHub Releases in the background at most once every ten minutes. The first launch starts the ten-minute interval. The launcher verifies the release asset against GitHub's SHA-256 digest and replaces only its own executable, preserving its filename. The next launch uses the new version. Each executable path has a separate timestamp and update lock under `%TEMP%\MicroLauncher`. Clearing that folder restarts the ten-minute interval. A failed check leaves the current version usable.
 
 For a local build, put the following in `demo.json` beside `demo.exe`. Use an absolute path to a trusted Micro Launcher build. Each launch checks that file instead of GitHub. Remove the setting to resume GitHub checks.
 

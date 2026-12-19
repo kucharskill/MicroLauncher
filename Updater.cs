@@ -66,7 +66,9 @@ internal static class Updater
         var json = new JavaScriptSerializer();
         string config = Path.ChangeExtension(exe, ".json");
         string source = File.Exists(config) ? json.Deserialize<Settings>(File.ReadAllText(config)).updatePath : null;
-        string marker = exe + ".update";
+        string directory = Path.Combine(Path.GetTempPath(), "MicroLauncher");
+        Directory.CreateDirectory(directory);
+        string marker = Path.Combine(directory, Launcher.PathKey(exe) + ".update");
         using (var guard = new FileStream(marker, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
             foreach (string old in Directory.GetFiles(Path.GetDirectoryName(exe), Path.GetFileName(exe) + ".*.previous"))
