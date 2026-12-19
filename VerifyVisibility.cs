@@ -62,6 +62,28 @@ internal static class VerifyVisibility
         }
     }
 
+    // Signal CMD before disposing the job. A forced exit can leave a terminal tab open.
+    private sealed class ConsoleLifetime : IDisposable
+    {
+        [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+        private readonly ApplicationContext context;
+        private readonly string signal;
+
+        internal ConsoleLifetime(ApplicationContext context, string signal)
+        {
+            this.context = context;
+            this.signal = signal;
+        }
+
+        public void Dispose()
+        {
+            File.WriteAllText(signal, "");
+            var process = (IntPtr)context.GetType().GetField("process", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+            Check(WaitForSingleObject(process, 5000) == 0, "Test console did not exit normally");
+            File.Delete(signal);
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -71,13 +93,20 @@ internal static class VerifyVisibility
             Directory.CreateDirectory(directory);
             string title = "NodeLauncher-Visibility-" + Guid.NewGuid().ToString("N");
             string script = Path.Combine(directory, "index.js");
+            string signal = Path.Combine(directory, title + ".stop");
+            File.WriteAllLines(Path.Combine(directory, "visibility.cmd"), new[] {
+                "@echo off", "title " + title, ":wait",
+                "if exist \"%~dp0" + title + ".stop\" exit /b 0",
+                "timeout /t 1 /nobreak >nul", "goto wait"
+            });
             File.WriteAllText(script,
-                "require('child_process').spawnSync(process.env.ComSpec, ['/d','/s','/c','\"start \"\" /wait cmd.exe /d /c \"title " + title + " & pause\"\"'], {windowsHide:true,windowsVerbatimArguments:true});");
+                "require('child_process').spawnSync(process.env.ComSpec, ['/d','/s','/c','\"start \"\" /wait cmd.exe /d /c visibility.cmd\"'], {windowsHide:true,windowsVerbatimArguments:true});");
             var assembly = Assembly.LoadFrom(args[0]);
             var type = assembly.GetType("Launcher+Supervisor", true);
             var context = (ApplicationContext)Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.NonPublic,
                 null, new object[] { args[1], script, directory, new string[0], title, directory, 5000 }, null);
             using (context)
+            using (new ConsoleLifetime(context, signal))
             using (var unrelated = new Form())
             using (var previouslyHidden = new Form())
             {
@@ -110,6 +139,7 @@ internal static class VerifyVisibility
             File.WriteAllText(settings, "{\"startMinimized\":true,\"updatePath\":\"C:/build/demo.exe\"}");
             using (var minimized = (ApplicationContext)Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.NonPublic,
                 null, new object[] { args[1], script, directory, new string[0], title, directory, 5000 }, null))
+            using (new ConsoleLifetime(minimized, signal))
             {
                 var tray = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(minimized);
                 var option = (ToolStripMenuItem)tray.ContextMenuStrip.Items[5];
