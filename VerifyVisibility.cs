@@ -105,6 +105,31 @@ internal static class VerifyVisibility
                 Check(!IsWindowVisible(hiddenHandle), "Show affected a previously hidden unrelated window");
                 Console.WriteLine("PASS: real console Hide/Show, dynamic menu and heading, repeated Hide, unrelated windows");
             }
+            string settings = Path.Combine(directory, title + ".json");
+            Check(!File.Exists(settings), "Default settings created a file");
+            File.WriteAllText(settings, "{\"startMinimized\":true,\"updatePath\":\"C:/build/demo.exe\"}");
+            using (var minimized = (ApplicationContext)Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.NonPublic,
+                null, new object[] { args[1], script, directory, new string[0], title, directory, 5000 }, null))
+            {
+                var tray = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(minimized);
+                var option = (ToolStripMenuItem)tray.ContextMenuStrip.Items[5];
+                Check(option.Checked && option.Text == "Start minimized", "Missing startup preference");
+                Wait(delegate {
+                    type.GetMethod("RefreshMenu", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(minimized, null);
+                    return tray.ContextMenuStrip.Items[1].Available;
+                }, "Startup did not hide the console");
+                tray.ContextMenuStrip.Items[1].PerformClick();
+                Wait(delegate { return Find(title) != IntPtr.Zero; }, "Show after minimized startup failed");
+                option.PerformClick();
+                string saved = File.ReadAllText(settings);
+                Check(saved.Contains("\"startMinimized\":false") && saved.Contains("C:/build/demo.exe"), "Settings lost");
+                File.Delete(settings);
+                option.PerformClick();
+                Check(File.ReadAllText(settings).Contains("\"startMinimized\":true"), "Settings not created");
+                option.PerformClick();
+                Check(File.ReadAllText(settings).Contains("\"startMinimized\":false"), "Settings file removed");
+                Console.WriteLine("PASS: minimized startup, Show, JSON persistence and updatePath");
+            }
             return 0;
         }
         catch (Exception error)

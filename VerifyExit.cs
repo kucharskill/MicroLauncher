@@ -50,7 +50,7 @@ internal static class VerifyExit
                     var tray = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
                     int available = 0;
                     foreach (ToolStripItem item in tray.ContextMenuStrip.Items) if (item.Available) available++;
-                    Check(available == 2, "Headless menu must contain only the heading and Exit");
+                    Check(available == 5, "Headless menu must include both startup options and Exit");
                     Check(tray.ContextMenuStrip.Items[0].Text == mode, "Incorrect application heading");
                     int childId = Int32.Parse(File.ReadAllText(ready));
                     using (var child = Process.GetProcessById(childId))

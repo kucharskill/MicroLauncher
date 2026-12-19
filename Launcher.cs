@@ -61,7 +61,7 @@ internal static class Launcher
             if (call) return CallPackageScript(node, root, appDirectory, args);
 
             bool ownsInstance = false;
-            using (var instance = new Mutex(false, InstanceKey(exe)))
+            using (var instance = new Mutex(false, @"Local\NodeLauncher_" + PathKey(exe)))
             {
                 if (!configuration.MultipleInstances)
                 {
@@ -190,10 +190,10 @@ internal static class Launcher
         }
     }
 
-    private static string InstanceKey(string exe)
+    private static string PathKey(string exe)
     {
         using (var hash = SHA256.Create())
-            return "Local\\NodeLauncher_" + BitConverter.ToString(hash.ComputeHash(
+            return BitConverter.ToString(hash.ComputeHash(
                 Encoding.UTF8.GetBytes(Path.GetFullPath(exe).ToUpperInvariant()))).Replace("-", "");
     }
 
@@ -249,13 +249,75 @@ internal static class Launcher
         return result.Append('"').ToString();
     }
 
+    private sealed class StartupPreferences
+    {
+        private readonly string runKey;
+        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private readonly string command, valueName, file;
+        private readonly JavaScriptSerializer json = new JavaScriptSerializer();
+
+        internal StartupPreferences(string exe, string registryPath = RunKey)
+        {
+            runKey = registryPath;
+            command = "\"" + exe + "\"";
+            valueName = "MicroLauncher_" + PathKey(exe);
+            file = Path.ChangeExtension(exe, ".json");
+        }
+
+        internal bool WithWindows()
+        {
+            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(runKey))
+                return key != null && String.Equals(key.GetValue(valueName) as string, command, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal void SetWithWindows(bool enabled)
+        {
+            using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(runKey))
+            {
+                if (enabled) key.SetValue(valueName, command);
+                else key.DeleteValue(valueName, false);
+            }
+        }
+
+        private Dictionary<string, object> Read()
+        {
+            if (!File.Exists(file)) return new Dictionary<string, object>();
+            var settings = json.DeserializeObject(File.ReadAllText(file)) as Dictionary<string, object>;
+            if (settings == null) throw new InvalidDataException("Expected a JSON object in " + file);
+            return settings;
+        }
+
+        internal bool Minimized()
+        {
+            object value;
+            return Read().TryGetValue("startMinimized", out value) && value is bool && (bool)value;
+        }
+
+        internal void SetMinimized(bool enabled)
+        {
+            var settings = Read();
+            settings["startMinimized"] = enabled;
+            string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, json.Serialize(settings));
+                if (File.Exists(file)) File.Replace(temp, file, null);
+                else File.Move(temp, file);
+            }
+            finally { File.Delete(temp); }
+        }
+    }
+
     private sealed class Supervisor : ApplicationContext
     {
         private IntPtr job, process;
         private readonly NotifyIcon tray;
         private readonly System.Windows.Forms.Timer timer;
         private readonly ToolStripMenuItem exitItem;
-        private readonly ToolStripMenuItem showItem, hideItem;
+        private readonly ToolStripMenuItem showItem, hideItem, windowsItem, minimizedItem;
+        private readonly StartupPreferences preferences;
+        private bool startHidden;
+        private long nextHideCheck;
         private readonly ToolStripSeparator windowSeparator;
         private NamedPipeServerStream controlPipe;
         private readonly object exitLock = new object();
@@ -283,6 +345,7 @@ internal static class Launcher
         internal Supervisor(string node, string app, string cwd, string[] args, string title, string appDirectory, int exitTimeout)
         {
             this.exitTimeout = exitTimeout;
+            preferences = new StartupPreferences(Path.Combine(cwd, title + ".exe"));
             job = Native.CreateJobObject(IntPtr.Zero, null);
             if (job == IntPtr.Zero) Native.Fail();
             try
@@ -329,6 +392,13 @@ internal static class Launcher
                 hideItem = (ToolStripMenuItem)menu.Items.Add("Hide", null, delegate { HideVisible(); });
                 windowSeparator = new ToolStripSeparator();
                 menu.Items.Add(windowSeparator);
+                windowsItem = (ToolStripMenuItem)menu.Items.Add("Start with Windows", null,
+                    delegate { ToggleOption(windowsItem, preferences.SetWithWindows); });
+                minimizedItem = (ToolStripMenuItem)menu.Items.Add("Start minimized", null,
+                    delegate { ToggleOption(minimizedItem, preferences.SetMinimized); });
+                ReadOption(minimizedItem, preferences.Minimized);
+                startHidden = minimizedItem.Enabled && minimizedItem.Checked;
+                menu.Items.Add(new ToolStripSeparator());
                 exitItem = (ToolStripMenuItem)menu.Items.Add("Exit", null, delegate { RequestExit(); });
                 menu.Opening += delegate { RefreshMenu(); };
                 tray.ContextMenuStrip = menu;
@@ -528,6 +598,11 @@ internal static class Launcher
                     ExitThread();
                     return;
                 }
+                if (startHidden && clock.ElapsedMilliseconds >= nextHideCheck)
+                {
+                    HideVisible();
+                    nextHideCheck = clock.ElapsedMilliseconds + (clock.ElapsedMilliseconds < 5000 ? 50 : 500);
+                }
                 if (clock.ElapsedMilliseconds - lastTooltipUpdate < 750) return;
                 lastTooltipUpdate = clock.ElapsedMilliseconds;
                 var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -620,10 +695,24 @@ internal static class Launcher
                 if (!CanRestore(entry.Key, entry.Value, ids)) hidden.Remove(entry.Key);
         }
 
+        private static void ReadOption(ToolStripMenuItem item, Func<bool> read)
+        {
+            try { item.Checked = read(); item.Enabled = true; item.ToolTipText = ""; }
+            catch (Exception error) { item.Enabled = false; item.ToolTipText = error.Message; }
+        }
+
+        private void ToggleOption(ToolStripMenuItem item, Action<bool> write)
+        {
+            try { write(!item.Checked); item.Checked = !item.Checked; }
+            catch (Exception error) { MessageBox.Show(error.Message, item.Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        }
+
         private void RefreshMenu()
         {
             var ids = ProcessIds();
             PruneHidden(ids);
+            ReadOption(windowsItem, preferences.WithWindows);
+            ReadOption(minimizedItem, preferences.Minimized);
             showItem.Available = hidden.Count > 0;
             hideItem.Available = VisibleManagedWindows(ids).Count > 0;
             windowSeparator.Available = showItem.Available || hideItem.Available;
@@ -644,6 +733,7 @@ internal static class Launcher
 
         private void ShowHidden()
         {
+            startHidden = false;
             var ids = ProcessIds();
             foreach (var entry in hidden)
             {

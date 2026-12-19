@@ -154,6 +154,28 @@ setInterval(()=>{},1000);
     $ErrorActionPreference = 'Stop'
     function Assert($condition, $message) { if (-not $condition) { throw $message } }
     $assembly = [Reflection.Assembly]::LoadFile("$projectRoot\micro-launcher.exe")
+    # Exercise registry persistence without touching the actual Windows sign-in key.
+    $key = 'Software\MicroLauncher-Test-' + [guid]::NewGuid().ToString('N')
+    $type = $assembly.GetType('Launcher+StartupPreferences', $true)
+    $flags = [Reflection.BindingFlags]'Instance,NonPublic'
+    $read = $type.GetMethod('WithWindows', $flags)
+    $write = $type.GetMethod('SetWithWindows', $flags)
+    $path = [string](Join-Path $testRoot 'first app\demo.exe')
+    $other = [string](Join-Path $testRoot 'second app\demo.exe')
+    $first = [Activator]::CreateInstance($type, $flags, $null, @($path, $key), $null)
+    $second = [Activator]::CreateInstance($type, $flags, $null, @($other, $key), $null)
+    try {
+        Assert (!$read.Invoke($first, $null)) 'Autostart must default to off'
+        $write.Invoke($first, @($true))
+        Assert ($read.Invoke($first, $null) -and !$read.Invoke($second, $null)) 'Autostart leaked across paths'
+        $entry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($key)
+        try { Assert ($entry.GetValue($entry.GetValueNames()[0]) -eq ('"' + $path + '"')) 'Invalid startup command' }
+        finally { $entry.Dispose() }
+        $write.Invoke($second, @($true))
+        $write.Invoke($first, @($false))
+        Assert (!$read.Invoke($first, $null) -and $read.Invoke($second, $null)) 'Autostart removal affected another copy'
+        Write-Output 'PASS: independent sign-in options and quoted paths'
+    } finally { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($key, $false) }
     $launcherType = $assembly.GetType('Launcher')
     $configMethod = $launcherType.GetMethod('ReadConfiguration', [Reflection.BindingFlags]'Static,NonPublic')
     $configDirectory = Join-Path $testRoot 'config-checks'
