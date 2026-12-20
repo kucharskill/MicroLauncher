@@ -50,7 +50,7 @@ internal static class VerifyExit
                     var tray = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
                     int available = 0;
                     foreach (ToolStripItem item in tray.ContextMenuStrip.Items) if (item.Available) available++;
-                    Check(available == 5, "Headless menu must include both startup options and Exit");
+                    Check(available == 6, "Headless menu must include both startup options, Restart and Exit");
                     Check(tray.ContextMenuStrip.Items[0].Text == mode, "Incorrect application heading");
                     int childId = Int32.Parse(File.ReadAllText(ready));
                     using (var child = Process.GetProcessById(childId))
@@ -63,11 +63,15 @@ internal static class VerifyExit
                             elapsed.Start();
                             if (mode == "natural") return;
                             var request = type.GetMethod("RequestExit", BindingFlags.Instance | BindingFlags.NonPublic);
-                            request.Invoke(context, null);
-                            refreshMenu.Invoke(context, null);
                             var item = (ToolStripMenuItem)type.GetField("exitItem", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
-                            Check(!item.Enabled, "Exit menu remained enabled");
+                            var restart = (ToolStripMenuItem)type.GetField("restartItem", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+                            if (mode == "helper") restart.PerformClick();
+                            else request.Invoke(context, null);
+                            refreshMenu.Invoke(context, null);
+                            Check(!item.Enabled && !restart.Enabled, "Shutdown actions remained enabled");
                             request.Invoke(context, null); // Must not send a second request or reset the deadline.
+                            Check((bool)type.GetProperty("RestartRequested", BindingFlags.Instance | BindingFlags.NonPublic)
+                                .GetValue(context, null) == (mode == "helper"), "Wrong shutdown action");
                         };
                         trigger.Start();
                         Application.Run(context);

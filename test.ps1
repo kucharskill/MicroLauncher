@@ -218,6 +218,38 @@ setInterval(()=>{},1000);
     Assert ($LASTEXITCODE -eq 0) 'Alert test compilation failed'
     & $alertTest "$PSScriptRoot\micro-launcher.exe" $nodeBinary "$testRoot\alerts" "$PSScriptRoot\test-alert.js" "$PSScriptRoot\examples\control.js"
     Assert ($LASTEXITCODE -eq 0) 'Alert protocol tests failed'
+    foreach ($mode in 'graceful', 'forced') {
+        $case = Join-Path $testRoot "restart-$mode"
+        New-Item -ItemType Directory -Path $case | Out-Null
+        Copy-Item "$PSScriptRoot\micro-launcher.exe" "$case\demo.exe"
+        Copy-Item "$PSScriptRoot\examples\control.js" $case
+        Set-Content "$case\config.json" '{"demo":{"exitTimeout":1000}}'
+        Set-Content "$case\demo_init.js" @'
+const fs = require('fs');
+const control = require('./control');
+const state = { pid: process.pid, parent: process.ppid, args: process.argv.slice(2), path: process.env.PATH };
+if (fs.existsSync('before.json')) {
+    fs.writeFileSync('after.json', JSON.stringify(state));
+} else {
+    state.child = require('child_process').spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {windowsHide:true}).pid;
+    fs.writeFileSync('before.json', JSON.stringify(state));
+    control.on('exitRequested', () => {
+        control.extendExitTimeout();
+        if (state.args[0] === 'graceful') setTimeout(() => process.exit(0), 200);
+    });
+    control.restart().then(ok => fs.writeFileSync('accepted.json', JSON.stringify(ok)));
+}
+'@
+        $p = Start-Process "$case\demo.exe" -ArgumentList $mode, '"argument with spaces"', '"quote\"inside"' -WindowStyle Hidden -PassThru
+        $launched.Add($p)
+        $before = Wait-Result "$case\before.json"
+        $after = Wait-Result "$case\after.json"
+        Assert (Wait-Result "$case\accepted.json") 'Restart was not acknowledged'
+        Assert ($p.WaitForExit(5000) -and $after.parent -ne $before.parent -and $after.pid -ne $before.pid) 'Restart did not replace both processes'
+        Assert ($before.path -ceq $after.path -and ($after.args -join '|') -ceq "$mode|argument with spaces|quote`"inside") 'Restart changed environment or arguments'
+        Assert (!(Get-Process -Id $before.child -ErrorAction SilentlyContinue)) 'Orphan after restart'
+        Write-Output "Restart ($mode) passed"
+    }
     Write-Output "Test artifacts: $testRoot"
 }
 finally {

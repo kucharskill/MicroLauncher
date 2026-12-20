@@ -57,6 +57,8 @@ internal static class Launcher
             string appDirectory = Directory.Exists(appPath) ? appPath : Path.GetDirectoryName(appPath);
             Configuration configuration = ReadConfiguration(appDirectory, Path.GetFileNameWithoutExtension(exe));
             if (node == null) throw new FileNotFoundException("Could not find node.exe in the application stack or PATH.");
+            var inherited = new[] { "PATH", "appName", "appPath", "NPM_CONFIG_PREFIX", "NPM_CONFIG_USERCONFIG",
+                "NPM_CONFIG_CACHE", "NODE_PATH" }.ToDictionary(key => key, key => Environment.GetEnvironmentVariable(key));
             ConfigureEnvironment(node, localNode, originalPath, appName, appPath, appDirectory);
             if (call) return CallPackageScript(node, root, appDirectory, args);
 
@@ -75,11 +77,14 @@ internal static class Launcher
                     using (var context = new Supervisor(node, appPath, root, args, Path.GetFileNameWithoutExtension(exe), appDirectory, configuration.ExitTimeout))
                     {
                         Application.Run(context);
-                        return context.ExitCode;
+                        if (!context.RestartRequested) return context.ExitCode;
                     }
                 }
                 finally { if (ownsInstance) instance.ReleaseMutex(); }
             }
+            Updater.Stop();
+            foreach (var item in inherited) Environment.SetEnvironmentVariable(item.Key, item.Value);
+            return StartDetached(exe, root, args);
         }
         catch (Exception error)
         {
@@ -313,10 +318,15 @@ internal static class Launcher
         private IntPtr job, process;
         private readonly NotifyIcon tray;
         private readonly System.Windows.Forms.Timer timer;
-        private readonly ToolStripMenuItem exitItem;
+        private readonly ToolStripMenuItem exitItem, restartItem;
+        internal bool RestartRequested { get; private set; }
         private readonly ToolStripMenuItem showItem, hideItem, windowsItem, minimizedItem;
         private readonly StartupPreferences preferences;
+        private readonly Thread uiThread = Thread.CurrentThread;
         private bool startHidden;
+        private readonly Dictionary<IntPtr, uint> restored = new Dictionary<IntPtr, uint>();
+        private long restoreDeadline;
+        private bool focusAttempted;
         private long nextHideCheck;
         private readonly ToolStripSeparator windowSeparator;
         private NamedPipeServerStream controlPipe;
@@ -399,6 +409,7 @@ internal static class Launcher
                 ReadOption(minimizedItem, preferences.Minimized);
                 startHidden = minimizedItem.Enabled && minimizedItem.Checked;
                 menu.Items.Add(new ToolStripSeparator());
+                restartItem = (ToolStripMenuItem)menu.Items.Add("Restart", null, delegate { RequestShutdown(true); });
                 exitItem = (ToolStripMenuItem)menu.Items.Add("Exit", null, delegate { RequestExit(); });
                 menu.Opening += delegate { RefreshMenu(); };
                 tray.ContextMenuStrip = menu;
@@ -419,15 +430,31 @@ internal static class Launcher
             catch { Dispose(); throw; }
         }
 
-        private void RequestExit()
+        private void StopForRestart()
+        {
+            if (!Native.TerminateJobObject(job, 1)) Native.Fail();
+            var wait = Stopwatch.StartNew();
+            while (ProcessIds().Count != 0)
+            {
+                if (wait.ElapsedMilliseconds > 5000) throw new TimeoutException("Processes did not stop. Restart cancelled.");
+                Thread.Sleep(20);
+            }
+        }
+
+        private void RequestExit() { RequestShutdown(false); }
+
+        private void RequestShutdown(bool restart)
         {
             lock (exitLock)
             {
                 if (exitRequested || stopping) return;
+                RestartRequested = restart;
                 exitRequested = true;
                 exitDeadline = clock.ElapsedMilliseconds + exitTimeout;
             }
-            exitItem.Enabled = false;
+            // Pipe requests arrive on a worker. RefreshMenu also checks this state on every opening.
+            if (Thread.CurrentThread == uiThread)
+                restartItem.Enabled = exitItem.Enabled = false;
             ThreadPool.QueueUserWorkItem(delegate { SendExitRequest(); });
         }
 
@@ -491,6 +518,11 @@ internal static class Launcher
                 var data = new JavaScriptSerializer().DeserializeObject(message) as Dictionary<string, object>;
                 object type;
                 if (data == null || !data.TryGetValue("type", out type)) return;
+                if (Object.Equals(type, "restart"))
+                {
+                    RequestShutdown(true);
+                    return;
+                }
                 if (Object.Equals(type, "alert"))
                 {
                     object id, text;
@@ -566,6 +598,7 @@ internal static class Launcher
             try
             {
                 if (alertVisible) return;
+                lock (exitLock) if (exitRequested) restartItem.Enabled = exitItem.Enabled = false;
                 AlertMessage alert = null;
                 lock (alerts) { if (alerts.Count > 0) alert = alerts.Dequeue(); }
                 if (alert != null)
@@ -598,6 +631,7 @@ internal static class Launcher
                     ExitThread();
                     return;
                 }
+                if (restored.Count > 0) FocusRestored();
                 if (startHidden && clock.ElapsedMilliseconds >= nextHideCheck)
                 {
                     HideVisible();
@@ -716,11 +750,12 @@ internal static class Launcher
             showItem.Available = hidden.Count > 0;
             hideItem.Available = VisibleManagedWindows(ids).Count > 0;
             windowSeparator.Available = showItem.Available || hideItem.Available;
-            lock (exitLock) exitItem.Enabled = !exitRequested && !stopping;
+            lock (exitLock) restartItem.Enabled = exitItem.Enabled = !exitRequested && !stopping;
         }
 
         private void HideVisible()
         {
+            restored.Clear();
             var ids = ProcessIds();
             PruneHidden(ids);
             foreach (var entry in VisibleManagedWindows(ids))
@@ -737,16 +772,47 @@ internal static class Launcher
             var ids = ProcessIds();
             foreach (var entry in hidden)
             {
-                if (CanRestore(entry.Key, entry.Value, ids))
-                    Native.ShowWindowAsync(entry.Key, entry.Value.ShowCommand);
+                if (CanRestore(entry.Key, entry.Value, ids) && Native.ShowWindowAsync(entry.Key, entry.Value.ShowCommand))
+                    restored[entry.Key] = entry.Value.WindowPid;
             }
             hidden.Clear();
+            focusAttempted = false;
+            restoreDeadline = clock.ElapsedMilliseconds + 1500;
+        }
+
+        // ShowWindowAsync queues the restore on another process's UI thread.
+        private void FocusRestored()
+        {
+            if (clock.ElapsedMilliseconds > restoreDeadline) { restored.Clear(); return; }
+            foreach (var entry in restored.ToArray())
+            {
+                IntPtr window = entry.Key;
+                if (!Native.IsWindowVisible(window) || Native.IsIconic(window)) continue;
+                restored.Remove(window);
+                uint pid;
+                Native.GetWindowThreadProcessId(window, out pid);
+                if (pid != entry.Value) continue;
+                if (!focusAttempted)
+                {
+                    focusAttempted = true;
+                    if (Native.GetForegroundWindow() == window || Native.SetForegroundWindow(window)) continue;
+                }
+                var flash = new Native.FlashInfo { Window = window, Flags = 2, Count = 3 };
+                flash.Size = (uint)Marshal.SizeOf(flash);
+                Native.FlashWindowEx(ref flash);
+            }
         }
 
         protected override void ExitThreadCore()
         {
             if (timer != null) timer.Stop();
             if (tray != null) tray.Visible = false;
+            lock (exitLock) stopping = true;
+            if (RestartRequested)
+            {
+                try { StopForRestart(); }
+                catch { RestartRequested = false; throw; }
+            }
             base.ExitThreadCore();
         }
 
@@ -812,6 +878,7 @@ internal static class Launcher
         [DllImport("kernel32.dll")] internal static extern bool FreeConsole();
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern uint ResumeThread(IntPtr thread);
         [DllImport("kernel32.dll")] internal static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", SetLastError = true)] internal static extern bool TerminateJobObject(IntPtr job, uint code);
         [DllImport("kernel32.dll")] internal static extern bool TerminateProcess(IntPtr process, uint code);
         [DllImport("kernel32.dll")] internal static extern bool GetExitCodeProcess(IntPtr process, out uint code);
         [DllImport("kernel32.dll")] internal static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
@@ -819,6 +886,15 @@ internal static class Launcher
         [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
         [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr window);
+        [StructLayout(LayoutKind.Sequential)] internal struct FlashInfo
+        {
+            internal uint Size;
+            internal IntPtr Window;
+            internal uint Flags, Count, Timeout;
+        }
+        [DllImport("user32.dll")] internal static extern bool FlashWindowEx(ref FlashInfo info);
+        [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] internal static extern bool ShowWindowAsync(IntPtr window, int command);
         [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr window, uint flags);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern int GetClassName(IntPtr window, StringBuilder name, int length);

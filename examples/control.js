@@ -7,6 +7,7 @@ let socket;
 let buffer = '';
 const alerts = new Map();
 let sequence = 0;
+let exiting = false;
 function finishAlert(id, result) {
     const resolve = alerts.get(id);
     if (!resolve) return;
@@ -29,6 +30,25 @@ control.alert = message => {
     });
 };
 
+// Keep the event loop alive until the launcher confirms shutdown or the pipe closes.
+control.restart = () => new Promise(resolve => {
+    if (exiting || !socket || !socket.writable) return resolve(false);
+    const finish = result => {
+        clearTimeout(timer);
+        control.off('exitRequested', accepted);
+        socket.off('close', failed);
+        if (!alerts.size) socket.unref();
+        resolve(result);
+    };
+    const accepted = () => finish(true);
+    const failed = () => finish(false);
+    const timer = setTimeout(failed, 5000);
+    socket.ref();
+    control.once('exitRequested', accepted);
+    socket.once('close', failed);
+    socket.write('{"type":"restart"}\n', error => { if (error) failed(); });
+});
+
 control.extendExitTimeout = () => {
     if (socket && socket.writable) socket.write('{"type":"extendExitTimeout"}\n');
 };
@@ -46,7 +66,10 @@ if (process.env.NODE_LAUNCHER_PIPE) {
             buffer = buffer.slice(end + 1);
             let message;
             try { message = JSON.parse(line); } catch { continue; }
-            if (message && message.type === 'exitRequested') control.emit('exitRequested');
+            if (message && message.type === 'exitRequested') {
+                exiting = true;
+                control.emit('exitRequested');
+            }
             if (message && message.type === 'alertDismissed') finishAlert(message.id, true);
         }
     });

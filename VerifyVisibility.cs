@@ -130,6 +130,8 @@ internal static class VerifyVisibility
                 show.Invoke(context, null);
                 Wait(delegate { return IsWindowVisible(target); }, "Show did not restore the console");
                 CheckMenu(type, context, title, false, true);
+                var focus = type.GetField("focusAttempted", BindingFlags.Instance | BindingFlags.NonPublic);
+                Wait(delegate { return (bool)focus.GetValue(context); }, "Show skipped foreground activation");
                 Check(!IsIconic(target), "Show restored the console as minimized");
                 Check(!IsWindowVisible(hiddenHandle), "Show affected a previously hidden unrelated window");
                 Console.WriteLine("PASS: real console Hide/Show, dynamic menu and heading, repeated Hide, unrelated windows");
