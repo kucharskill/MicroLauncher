@@ -137,6 +137,24 @@ Send further extensions explicitly while making progress if a step takes longer 
 
 Planned application exit may use the same application-owned cleanup procedure without a tray request. No special message is required when Node exits: the launcher already detects this and closes remaining job processes. A crash or forced kill cannot guarantee application cleanup, particularly for services outside the job.
 
+### Tray notifications
+
+Copy the updated [control helper](examples/control.js) into your app and restart it with a launcher that supports notifications. Use `notify` for a short message that needs no response, even when the terminal is hidden.
+
+```js
+const control = require('./control');
+await control.notify('Model limit reached. Retrying in 10 minutes.', {
+    title: 'LLM API Proxy',
+    type: 'warning'
+});
+```
+
+Calling `control.notify(text)` uses the executable name without its extension and the default type `info`. Other types are `warning` and `error`. The text must contain 1 to 255 UTF-16 code units. The optional title can contain up to 63. Invalid arguments reject the promise with a `TypeError`.
+
+The promise resolves to `true` when the launcher confirms it called Windows without an error. It returns `false` on failure, disconnection or no response within five seconds, including from older launchers. Windows controls how long the banner stays visible and may suppress it. The result cannot confirm that anyone saw it. Your app controls how often it sends notifications.
+
+The pipe request `{"type":"notify","id":"1","message":"Ready","level":"info"}` accepts an optional `title`. The launcher replies with `{"type":"notifyResult","id":"1","accepted":true}` without waiting for dismissal.
+
 ### Text alerts
 
 The independent message `{ "type": "alert", "id": "1", "message": "Application message" }` displays a standard Windows information dialog with the application's title. It does not request Exit, alter exitTimeout, or terminate the application. Text supports UTF-8, including fragmented multibyte characters, and is limited to 3000 characters.

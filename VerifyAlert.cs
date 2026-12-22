@@ -20,8 +20,9 @@ internal static class VerifyAlert
         try
         {
             var type = Assembly.LoadFrom(args[0]).GetType("Launcher+Supervisor", true);
-            foreach (string mode in new[] { "message", "startup-error" })
+            foreach (string mode in new[] { "message", "startup-error", "notify", "notify-warning" })
             {
+                bool notification = mode.StartsWith("notify");
                 string directory = Path.Combine(args[2], mode);
                 Directory.CreateDirectory(directory);
                 string script = Path.Combine(directory, "index.js");
@@ -55,8 +56,16 @@ internal static class VerifyAlert
                             }, IntPtr.Zero);
                             if (clock.ElapsedMilliseconds > 15000) throw new Exception("Alert verification timed out.");
                             string ack = Path.Combine(directory, "ack");
-                            if (mode == "message" && File.Exists(ack) && !exitRequested)
+                            if (mode != "startup-error" && File.Exists(ack) && !exitRequested)
                             {
+                                if (notification)
+                                {
+                                    var tray = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+                                    if (tray.BalloonTipTitle != (mode == "notify" ? title : "Micro Launcher test") ||
+                                        tray.BalloonTipIcon != (mode == "notify" ? ToolTipIcon.Info : ToolTipIcon.Warning) ||
+                                        tray.BalloonTipText != File.ReadAllText(Path.Combine(directory, "message")))
+                                        throw new Exception("Incorrect notification content.");
+                                }
                                 using (var node = Process.GetProcessById(Int32.Parse(File.ReadAllText(ack))))
                                     if (node.HasExited) throw new Exception("Displaying an alert stopped Node.");
                                 exitRequested = true;
@@ -68,9 +77,9 @@ internal static class VerifyAlert
                     timer.Start();
                     Application.Run(context);
                     if (failure != null) throw failure;
-                    if (!shown || !File.Exists(Path.Combine(directory, "ack"))) throw new Exception("Alert was not displayed and acknowledged.");
+                    if (shown == notification || !File.Exists(Path.Combine(directory, "ack"))) throw new Exception("Unexpected dialog or missing acknowledgement.");
                     int code = (int)type.GetField("ExitCode", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
-                    if (code != (mode == "message" ? 17 : 1)) throw new Exception("Unexpected exit code: " + code);
+                    if (code != (mode == "startup-error" ? 1 : 17)) throw new Exception("Unexpected exit code: " + code);
                 }
                 Console.WriteLine("PASS: alert protocol " + mode);
             }

@@ -339,6 +339,7 @@ internal static class Launcher
         private readonly Dictionary<uint, IntPtr> registeredConsoles = new Dictionary<uint, IntPtr>();
         private readonly Dictionary<IntPtr, HiddenWindow> hidden = new Dictionary<IntPtr, HiddenWindow>();
         private readonly Queue<AlertMessage> alerts = new Queue<AlertMessage>();
+        private readonly Queue<Action<string>> notifications = new Queue<Action<string>>();
         private bool alertVisible;
         private sealed class AlertMessage
         {
@@ -523,13 +524,29 @@ internal static class Launcher
                     RequestShutdown(true);
                     return;
                 }
-                if (Object.Equals(type, "alert"))
+                if (Object.Equals(type, "alert") || Object.Equals(type, "notify"))
                 {
                     object id, text;
                     if (!data.TryGetValue("id", out id) || !(id is string) || ((string)id).Length > 64 ||
                         !data.TryGetValue("message", out text) || !(text is string) ||
                         ((string)text).Length == 0 || ((string)text).Length > 3000) return;
-                    lock (alerts) alerts.Enqueue(new AlertMessage { Id = (string)id, Text = (string)text });
+                    if (Object.Equals(type, "notify"))
+                    {
+                        object caption, level;
+                        if (((string)text).Length > 255 || ((string)text).Contains("\0")) return;
+                        if (data.TryGetValue("title", out caption) && (!(caption is string) ||
+                            ((string)caption).Length > 63 || ((string)caption).Contains("\0"))) return;
+                        var icon = ToolTipIcon.Info;
+                        if (data.TryGetValue("level", out level))
+                        {
+                            if (Object.Equals(level, "warning")) icon = ToolTipIcon.Warning;
+                            else if (Object.Equals(level, "error")) icon = ToolTipIcon.Error;
+                            else if (!Object.Equals(level, "info")) return;
+                        }
+                        lock (notifications) notifications.Enqueue(title =>
+                            Notify((string)id, (string)text, (string)caption, title, icon));
+                    }
+                    else lock (alerts) alerts.Enqueue(new AlertMessage { Id = (string)id, Text = (string)text });
                     return;
                 }
                 if (Object.Equals(type, "registerProcess"))
@@ -593,10 +610,37 @@ internal static class Launcher
             }
         }
 
+        private void Notify(string id, string text, string caption, string title, ToolTipIcon icon)
+        {
+            if (String.IsNullOrEmpty(caption)) caption = title.Length > 63 ? title.Substring(0, 63) : title;
+            bool accepted = false;
+            try
+            {
+                tray.BalloonTipTitle = caption;
+                tray.BalloonTipText = text;
+                tray.BalloonTipIcon = icon;
+                tray.ShowBalloonTip(5000);
+                accepted = true;
+            }
+            catch (System.ComponentModel.Win32Exception) { }
+            catch (InvalidOperationException) { }
+            ThreadPool.QueueUserWorkItem(delegate {
+                byte[] response = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new {
+                    type = "notifyResult", id, accepted
+                }) + "\n");
+                try { lock (writeLock) { controlPipe.Write(response, 0, response.Length); controlPipe.Flush(); } }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            });
+        }
+
         private void Refresh(string title)
         {
             try
             {
+                Action<string> notification = null;
+                lock (notifications) if (notifications.Count > 0) notification = notifications.Dequeue();
+                if (notification != null) notification(title);
                 if (alertVisible) return;
                 lock (exitLock) if (exitRequested) restartItem.Enabled = exitItem.Enabled = false;
                 AlertMessage alert = null;
