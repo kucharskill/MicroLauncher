@@ -35,7 +35,10 @@ if (mode === 'helper') {
                 if (message.type !== 'exitRequested') continue;
                 fs.writeFileSync('requests', String(++requests));
                 const extend = () => socket.write('{"type":"extendExitTimeout"}\n');
-                if (mode === 'graceful' || mode === 'late-client') {
+                if (mode === 'session-timeout') {
+                    setInterval(extend, 100);
+                    setTimeout(() => process.exit(17), 4500);
+                } else if (mode === 'graceful' || mode === 'late-client' || mode === 'session') {
                     extend();
                     setTimeout(() => process.exit(17), 200);
                 } else if (mode === 'extend') {

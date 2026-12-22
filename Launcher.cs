@@ -315,6 +315,37 @@ internal static class Launcher
 
     private sealed class Supervisor : ApplicationContext
     {
+        // Session broadcasts reach top-level windows, not message-only windows.
+        private sealed class SessionWindow : NativeWindow
+        {
+            private readonly Supervisor owner;
+
+            internal SessionWindow(Supervisor owner)
+            {
+                this.owner = owner;
+                CreateHandle(new CreateParams());
+            }
+
+            protected override void WndProc(ref Message message)
+            {
+                const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
+                if (message.Msg == WM_QUERYENDSESSION)
+                {
+                    message.Result = new IntPtr(1);
+                    return;
+                }
+                if (message.Msg == WM_ENDSESSION)
+                {
+                    if (message.WParam != IntPtr.Zero) owner.EndSession();
+                    message.Result = IntPtr.Zero;
+                    return;
+                }
+                base.WndProc(ref message);
+            }
+        }
+
+        private readonly SessionWindow sessionWindow;
+        private bool endingSession;
         private IntPtr job, process;
         private readonly NotifyIcon tray;
         private readonly System.Windows.Forms.Timer timer;
@@ -425,6 +456,7 @@ internal static class Launcher
                 timer = new System.Windows.Forms.Timer();
                 timer.Interval = 50;
                 timer.Tick += delegate { Refresh(title); };
+                sessionWindow = new SessionWindow(this);
                 var pipeThread = new Thread(ControlLoop);
                 pipeThread.IsBackground = true;
                 pipeThread.Start();
@@ -447,6 +479,28 @@ internal static class Launcher
 
         private void RequestExit() { RequestShutdown(false); }
 
+        private void EndSession()
+        {
+            lock (exitLock)
+            {
+                if (endingSession || stopping) return;
+                endingSession = true;
+                RestartRequested = false;
+                long limit = clock.ElapsedMilliseconds + 3000;
+                exitDeadline = exitRequested ? Math.Min(exitDeadline, limit) : limit;
+                exitRequested = true;
+            }
+            timer.Stop();
+            ThreadPool.QueueUserWorkItem(delegate { SendExitRequest(); });
+            // Windows can end the session as soon as this handler returns.
+            uint remaining = (uint)Math.Max(0, exitDeadline - clock.ElapsedMilliseconds);
+            uint code;
+            ExitCode = Native.WaitForSingleObject(process, remaining) == 0 && Native.GetExitCodeProcess(process, out code)
+                ? unchecked((int)code) : 1;
+            Native.TerminateJobObject(job, 1);
+            ExitThread();
+        }
+
         private void RequestShutdown(bool restart)
         {
             lock (exitLock)
@@ -465,7 +519,7 @@ internal static class Launcher
         {
             lock (exitLock)
             {
-                if (!exitRequested || shutdownAnnounced) return;
+                if (endingSession || !exitRequested || shutdownAnnounced) return;
                 shutdownAnnounced = true;
             }
             restartItem.Enabled = exitItem.Enabled = false;
@@ -591,7 +645,7 @@ internal static class Launcher
                 lock (exitLock)
                 {
                     long now = clock.ElapsedMilliseconds;
-                    if (!stopping && exitRequested && now < exitDeadline) exitDeadline = now + exitTimeout;
+                    if (!endingSession && !stopping && exitRequested && now < exitDeadline) exitDeadline = now + exitTimeout;
                 }
             }
             catch (ArgumentException) { } // Invalid protocol messages do not extend the timeout.
@@ -664,6 +718,7 @@ internal static class Launcher
                     alertVisible = true;
                     try { MessageBox.Show(alert.Text, title, MessageBoxButtons.OK, MessageBoxIcon.Information); }
                     finally { alertVisible = false; }
+                    if (endingSession) return;
                     try
                     {
                         byte[] response = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new {
@@ -881,6 +936,7 @@ internal static class Launcher
             if (disposing)
             {
                 if (controlPipe != null) controlPipe.Dispose();
+                if (sessionWindow != null && sessionWindow.Handle != IntPtr.Zero) sessionWindow.DestroyHandle();
                 if (timer != null) timer.Dispose();
                 if (tray != null)
                 {
