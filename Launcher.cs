@@ -323,6 +323,8 @@ internal static class Launcher
         private readonly ToolStripMenuItem showItem, hideItem, windowsItem, minimizedItem;
         private readonly StartupPreferences preferences;
         private readonly Thread uiThread = Thread.CurrentThread;
+        private readonly string appTitle;
+        private bool shutdownAnnounced;
         private bool startHidden;
         private readonly Dictionary<IntPtr, uint> restored = new Dictionary<IntPtr, uint>();
         private long restoreDeadline;
@@ -356,6 +358,7 @@ internal static class Launcher
         internal Supervisor(string node, string app, string cwd, string[] args, string title, string appDirectory, int exitTimeout)
         {
             this.exitTimeout = exitTimeout;
+            appTitle = title;
             preferences = new StartupPreferences(Path.Combine(cwd, title + ".exe"));
             job = Native.CreateJobObject(IntPtr.Zero, null);
             if (job == IntPtr.Zero) Native.Fail();
@@ -453,10 +456,20 @@ internal static class Launcher
                 exitRequested = true;
                 exitDeadline = clock.ElapsedMilliseconds + exitTimeout;
             }
-            // Pipe requests arrive on a worker. RefreshMenu also checks this state on every opening.
-            if (Thread.CurrentThread == uiThread)
-                restartItem.Enabled = exitItem.Enabled = false;
             ThreadPool.QueueUserWorkItem(delegate { SendExitRequest(); });
+            if (Thread.CurrentThread == uiThread) AnnounceShutdown();
+        }
+
+        // Pipe requests arrive on a worker. Only the UI thread touches the tray.
+        private void AnnounceShutdown()
+        {
+            lock (exitLock)
+            {
+                if (!exitRequested || shutdownAnnounced) return;
+                shutdownAnnounced = true;
+            }
+            restartItem.Enabled = exitItem.Enabled = false;
+            Notify(null, RestartRequested ? "Restarting..." : "Shutting down...", null, appTitle, ToolTipIcon.Info);
         }
 
         private void SendExitRequest()
@@ -624,6 +637,7 @@ internal static class Launcher
             }
             catch (System.ComponentModel.Win32Exception) { }
             catch (InvalidOperationException) { }
+            if (id == null) return;
             ThreadPool.QueueUserWorkItem(delegate {
                 byte[] response = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new {
                     type = "notifyResult", id, accepted
@@ -641,8 +655,8 @@ internal static class Launcher
                 Action<string> notification = null;
                 lock (notifications) if (notifications.Count > 0) notification = notifications.Dequeue();
                 if (notification != null) notification(title);
+                AnnounceShutdown();
                 if (alertVisible) return;
-                lock (exitLock) if (exitRequested) restartItem.Enabled = exitItem.Enabled = false;
                 AlertMessage alert = null;
                 lock (alerts) { if (alerts.Count > 0) alert = alerts.Dequeue(); }
                 if (alert != null)
@@ -850,8 +864,9 @@ internal static class Launcher
         protected override void ExitThreadCore()
         {
             if (timer != null) timer.Stop();
-            if (tray != null) tray.Visible = false;
             lock (exitLock) stopping = true;
+            AnnounceShutdown();
+            if (tray != null) tray.Visible = false;
             if (RestartRequested)
             {
                 try { StopForRestart(); }

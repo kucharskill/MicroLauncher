@@ -77,6 +77,10 @@ internal static class VerifyExit
                         Application.Run(context);
                         trigger.Stop();
                         elapsed.Stop();
+                        string expected = mode == "helper" ? "Restarting..." : "Shutting down...";
+                        if (mode == "natural") Check(String.IsNullOrEmpty(tray.BalloonTipText), "Unexpected shutdown notification");
+                        else Check(tray.BalloonTipText == expected && tray.BalloonTipTitle == mode &&
+                            tray.BalloonTipIcon == ToolTipIcon.Info, "Wrong shutdown notification for " + mode);
                         int code = (int)type.GetField("ExitCode", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
                         bool graceful = mode == "graceful" || mode == "helper" || mode == "extend" || mode == "late-client" || mode == "natural";
                         Check(code == (graceful ? 17 : 1), "Wrong exit code for " + mode + ": " + code);
