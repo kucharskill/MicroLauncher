@@ -91,7 +91,7 @@ internal static class VerifyVisibility
         {
             string directory = args[2];
             Directory.CreateDirectory(directory);
-            string title = "NodeLauncher-Visibility-" + Guid.NewGuid().ToString("N");
+            string title = "Visibility-" + Guid.NewGuid().ToString("N").Substring(0, 12);
             string script = Path.Combine(directory, "index.js");
             string signal = Path.Combine(directory, title + ".stop");
             File.WriteAllLines(Path.Combine(directory, "visibility.cmd"), new[] {
@@ -114,6 +114,14 @@ internal static class VerifyVisibility
                 unrelated.Show();
                 IntPtr hiddenHandle = previouslyHidden.Handle;
                 Wait(delegate { return Find(title) != IntPtr.Zero; }, "No visible console window");
+                var icon = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
+                Wait(delegate {
+                    return icon.Text.Contains("cmd") && icon.Text.Contains("node");
+                }, "Tooltip did not pick up the child console and Node");
+                Check(icon.Text.StartsWith(title + ": ") && !icon.Text.Contains(".exe") &&
+                    icon.Text.IndexOf("cmd") == icon.Text.LastIndexOf("cmd") &&
+                    icon.Text.IndexOf("cmd") < icon.Text.IndexOf("node"), "Unexpected tooltip: " + icon.Text);
+                Console.WriteLine("PASS: tray process names: " + icon.Text);
                 IntPtr target = Find(title);
                 Thread.Sleep(300); // Allow the terminal to finish assigning its ConPTY owner.
                 Check(IsWindowVisible(target), "Console was not visible before Hide");

@@ -753,12 +753,27 @@ internal static class Launcher
                 if (clock.ElapsedMilliseconds - lastTooltipUpdate < 750) return;
                 lastTooltipUpdate = clock.ElapsedMilliseconds;
                 var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                var image = new StringBuilder(512);
                 foreach (int pid in ProcessIds())
                 {
-                    try { using (var p = Process.GetProcessById(pid)) names.Add(p.ProcessName); }
-                    catch (ArgumentException) { }
-                    catch (InvalidOperationException) { }
-                    catch (System.ComponentModel.Win32Exception) { }
+                    // Process.ProcessName on .NET Framework can enumerate the entire system per PID.
+                    const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+                    IntPtr handle = Native.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+                    if (handle == IntPtr.Zero) continue;
+                    try
+                    {
+                        int size = image.Capacity;
+                        if (!Native.QueryFullProcessImageName(handle, 0, image, ref size))
+                        {
+                            if (Marshal.GetLastWin32Error() != 122) continue; // ERROR_INSUFFICIENT_BUFFER
+                            image.EnsureCapacity(32768);
+                            size = image.Capacity;
+                            if (!Native.QueryFullProcessImageName(handle, 0, image, ref size)) continue;
+                        }
+                        string path = image.ToString();
+                        names.Add(Path.GetFileNameWithoutExtension(path.Substring(path.LastIndexOf('\\') + 1)));
+                    }
+                    finally { Native.CloseHandle(handle); }
                 }
                 string text = title + ": " + String.Join(", ", names);
                 // WinForms NotifyIcon.Text on .NET Framework supports 63 characters.
@@ -986,6 +1001,8 @@ internal static class Launcher
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] internal static extern bool CreateProcess(string application, StringBuilder command, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref StartupInfo startup, out ProcessInfo info);
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern bool QueryFullProcessImageName(IntPtr process, uint flags, [Out] StringBuilder image, ref int size);
         [DllImport("kernel32.dll")] internal static extern IntPtr GetConsoleWindow();
         [DllImport("kernel32.dll")] internal static extern uint GetConsoleCP();
         [DllImport("kernel32.dll")] internal static extern uint GetConsoleProcessList([Out] uint[] processes, uint count);
