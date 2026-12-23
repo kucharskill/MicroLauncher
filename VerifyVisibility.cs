@@ -116,11 +116,16 @@ internal static class VerifyVisibility
                 Wait(delegate { return Find(title) != IntPtr.Zero; }, "No visible console window");
                 var icon = (NotifyIcon)type.GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(context);
                 Wait(delegate {
-                    return icon.Text.Contains("cmd") && icon.Text.Contains("node");
-                }, "Tooltip did not pick up the child console and Node");
-                Check(icon.Text.StartsWith(title + ": ") && !icon.Text.Contains(".exe") &&
-                    icon.Text.IndexOf("cmd") == icon.Text.LastIndexOf("cmd") &&
-                    icon.Text.IndexOf("cmd") < icon.Text.IndexOf("node"), "Unexpected tooltip: " + icon.Text);
+                    return icon.Text.Contains("node") && icon.Text.Contains(" processes | ");
+                }, "Tooltip did not count the child console and Node");
+                Check(icon.Text.StartsWith(title + "\n") && !icon.Text.Contains(".exe") &&
+                    !icon.Text.Contains("cmd") && !icon.Text.Contains("conhost") &&
+                    (icon.Text.EndsWith(" MB") || icon.Text.EndsWith("N/A")), "Unexpected tooltip: " + icon.Text);
+                var tooltip = type.GetMethod("Tooltip", BindingFlags.Static | BindingFlags.NonPublic);
+                string longTip = (string)tooltip.Invoke(null, new object[] { new string('x', 80), new[] { "node" }, 12, 193000000UL });
+                Check(longTip.Length <= 63 && longTip.EndsWith("...\n12 processes | 184 MB"), longTip);
+                string missing = (string)tooltip.Invoke(null, new object[] { "demo", new string[0], 1, null });
+                Check(missing == "demo\n1 process | N/A", missing);
                 Console.WriteLine("PASS: tray process names: " + icon.Text);
                 IntPtr target = Find(title);
                 Thread.Sleep(300); // Allow the terminal to finish assigning its ConPTY owner.

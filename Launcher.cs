@@ -754,14 +754,22 @@ internal static class Launcher
                 lastTooltipUpdate = clock.ElapsedMilliseconds;
                 var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
                 var image = new StringBuilder(512);
-                foreach (int pid in ProcessIds())
+                var ids = ProcessIds();
+                ulong privateBytes = 0;
+                bool complete = true;
+                foreach (int pid in ids)
                 {
                     // Process.ProcessName on .NET Framework can enumerate the entire system per PID.
                     const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
                     IntPtr handle = Native.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
-                    if (handle == IntPtr.Zero) continue;
+                    if (handle == IntPtr.Zero) { complete = false; continue; }
                     try
                     {
+                        Native.MemoryCounters counters;
+                        if (Native.GetProcessMemoryInfo(handle, out counters, Native.CountersSize) &&
+                            counters.Size >= Native.CountersSize)
+                            privateBytes += counters.PrivateWorkingSetSize.ToUInt64();
+                        else complete = false;
                         int size = image.Capacity;
                         if (!Native.QueryFullProcessImageName(handle, 0, image, ref size))
                         {
@@ -771,13 +779,13 @@ internal static class Launcher
                             if (!Native.QueryFullProcessImageName(handle, 0, image, ref size)) continue;
                         }
                         string path = image.ToString();
-                        names.Add(Path.GetFileNameWithoutExtension(path.Substring(path.LastIndexOf('\\') + 1)));
+                        string name = Path.GetFileNameWithoutExtension(path.Substring(path.LastIndexOf('\\') + 1));
+                        if (!ConsoleHelpers.Contains(name)) names.Add(name);
                     }
                     finally { Native.CloseHandle(handle); }
                 }
-                string text = title + ": " + String.Join(", ", names);
-                // WinForms NotifyIcon.Text on .NET Framework supports 63 characters.
-                tray.Text = text.Length > 63 ? text.Substring(0, 60) + "..." : text;
+                string text = Tooltip(title, names, ids.Count, complete ? (ulong?)privateBytes : null);
+                if (tray.Text != text) tray.Text = text;
             }
             catch (Exception error)
             {
@@ -789,6 +797,26 @@ internal static class Launcher
         }
 
         private long lastTooltipUpdate = -750;
+
+        private static readonly HashSet<string> ConsoleHelpers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "conhost", "OpenConsole", "cmd", "powershell", "pwsh", "wscript", "cscript" };
+
+        private static string Tooltip(string title, IEnumerable<string> names, int count, ulong? bytes)
+        {
+            string memory = bytes.HasValue ? ((bytes.Value + 524288) / 1048576) + " MB" : "N/A";
+            string summary = count + (count == 1 ? " process | " : " processes | ") + memory;
+            string list = String.Join(", ", names);
+            // Reserve the last line even when the title alone would exceed the WinForms limit.
+            int space = 63 - summary.Length - 1;
+            string header = list.Length == 0 ? title : title + "\n" + list;
+            if (header.Length > space)
+            {
+                int cut = space - 3;
+                if (char.IsHighSurrogate(header[cut - 1])) cut--;
+                header = header.Substring(0, cut).TrimEnd('\n', ',', ' ') + "...";
+            }
+            return header + "\n" + summary;
+        }
 
         private Dictionary<IntPtr, HiddenWindow> VisibleManagedWindows(HashSet<int> ids)
         {
@@ -1001,6 +1029,18 @@ internal static class Launcher
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] internal static extern bool CreateProcess(string application, StringBuilder command, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref StartupInfo startup, out ProcessInfo info);
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        // PROCESS_MEMORY_COUNTERS_EX2. Older systems may return only the common prefix.
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MemoryCounters
+        {
+            internal uint Size, PageFaultCount;
+            internal UIntPtr PeakWorkingSet, WorkingSet, PeakPaged, Paged, PeakNonPaged, NonPaged;
+            internal UIntPtr Pagefile, PeakPagefile, PrivateUsage, PrivateWorkingSetSize;
+            internal ulong SharedCommitUsage;
+        }
+        internal static readonly uint CountersSize = (uint)Marshal.SizeOf(typeof(MemoryCounters));
+        [DllImport("psapi.dll")]
+        internal static extern bool GetProcessMemoryInfo(IntPtr process, out MemoryCounters counters, uint size);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern bool QueryFullProcessImageName(IntPtr process, uint flags, [Out] StringBuilder image, ref int size);
         [DllImport("kernel32.dll")] internal static extern IntPtr GetConsoleWindow();
